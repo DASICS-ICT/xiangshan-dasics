@@ -903,19 +903,30 @@ class CSR(implicit p: Parameters) extends FunctionUnit
 
   // Illegal priviledged operation list
   val illegalMret = valid && isMret && privilegeMode < ModeM
-  val illegalSret = valid && isSret && privilegeMode < ModeS
+  val illegalSret = valid && isSret && (
+    privilegeMode < ModeS ||
+    (HasDasics.B && privilegeMode === ModeS && isUntrusted)
+  )
   val illegalSModeSret = valid && isSret && privilegeMode === ModeS && mstatusStruct.tsr.asBool
+  // Under KDASICS, URET is a U-mode-only instruction.  Keep the legacy
+  // implementation unchanged when the core is built without DASICS.
+  val illegalUret = HasDasics.B && valid && isUret && (
+    privilegeMode =/= ModeU || isUntrusted
+  )
   // When TW=1, then if WFI is executed in any less-privileged mode,
   // and it does not complete within an implementation-specific, bounded time limit,
   // the WFI instruction causes an illegal instruction exception.
   // The time limit may always be 0, in which case WFI always causes
   // an illegal instruction exception in less-privileged modes when TW=1.
-  val illegalWFI = valid && isWFI && privilegeMode < ModeM && mstatusStruct.tw === 1.U
+  val illegalWFI = valid && isWFI && (
+    privilegeMode < ModeM && mstatusStruct.tw === 1.U ||
+    HasDasics.B && isUntrusted && (privilegeMode === ModeS || privilegeMode === ModeU)
+  )
 
   // Illegal priviledged instruction check
   val isIllegalAddr = valid && CSROpType.needAccess(func) && MaskedRegMap.isIllegalAddr(mapping, addr)
   val isIllegalAccess = wen && !permitted
-  val isIllegalPrivOp = illegalMret || illegalSret || illegalSModeSret || illegalWFI
+  val isIllegalPrivOp = illegalMret || illegalSret || illegalSModeSret || illegalUret || illegalWFI
 
   // expose several csr bits for tlb
   tlbBundle.priv.mxr   := mstatusStruct.mxr.asBool
@@ -944,7 +955,7 @@ class CSR(implicit p: Parameters) extends FunctionUnit
       retTarget := mepc(VAddrBits-1, 0)
     }.elsewhen (isSret && !illegalSret && !illegalSModeSret) {
       retTarget := sepc(VAddrBits-1, 0)
-    }.elsewhen (isUret) {
+    }.elsewhen (isUret && !illegalUret) {
       retTarget := uepc(VAddrBits-1, 0)
     }.otherwise {
       illegalRetTarget := true.B
@@ -983,7 +994,7 @@ class CSR(implicit p: Parameters) extends FunctionUnit
       mstatusNew.spp := ModeU
       mstatus := mstatusNew.asUInt
       when (mstatusOld.spp =/= ModeM) { mstatusNew.mprv := 0.U }
-    }.elsewhen(isUret) {
+    }.elsewhen(isUret && !illegalUret) {
       val mstatusOld = WireInit(mstatus.asTypeOf(new MstatusStruct))
       val mstatusNew = WireInit(mstatus.asTypeOf(new MstatusStruct))
       // mstatusNew.mpp.m := ModeU //TODO: add mode U
@@ -1012,21 +1023,26 @@ class CSR(implicit p: Parameters) extends FunctionUnit
   dasics_main_cfg.gen(dasicsMainCfg);
 
   val csrExceptionVec = WireInit(cfIn.exceptionVec)
+  // CSET/CUET are legacy bits: they no longer bypass an ECALL fault from an
+  // enabled untrusted S/U domain.
+  val hasDasicsUEcallFault =
+    HasDasics.B && privilegeMode === ModeU && io.in.valid && isEcall && isUntrusted
+  val hasDasicsSEcallFault =
+    HasDasics.B && privilegeMode === ModeS && io.in.valid && isEcall && isUntrusted
   csrExceptionVec(breakPoint) := io.in.valid && isEbreak
   csrExceptionVec(ecallM) := privilegeMode === ModeM && io.in.valid && isEcall
-  csrExceptionVec(ecallS) := privilegeMode === ModeS && io.in.valid && isEcall && (!isUntrusted || isUntrusted && dasicsCfg.closeSEcallFault)
-  csrExceptionVec(ecallU) := privilegeMode === ModeU && io.in.valid && isEcall && (!isUntrusted || isUntrusted && dasicsCfg.closeUEcallFault)
+  csrExceptionVec(ecallS) := privilegeMode === ModeS && io.in.valid && isEcall && !hasDasicsSEcallFault
+  csrExceptionVec(ecallU) := privilegeMode === ModeU && io.in.valid && isEcall && !hasDasicsUEcallFault
 
-  // handle dasics ecall fault  
-  val hasDasicsUEcallFault =  HasDasics.B && privilegeMode === ModeU && io.in.valid && isEcall && isUntrusted && !dasicsCfg.closeUEcallFault
+  // Handle DASICS ECALL faults (cause 0x18/0x19, dfreason 1).
   csrExceptionVec(dasicsUCheckFault) := cfIn.exceptionVec(dasicsUCheckFault) || hasDasicsUEcallFault
-  val hasDasicsSEcallFault =  HasDasics.B && privilegeMode === ModeS && io.in.valid && isEcall && isUntrusted && !dasicsCfg.closeSEcallFault
   csrExceptionVec(dasicsSCheckFault) := cfIn.exceptionVec(dasicsSCheckFault) || hasDasicsSEcallFault
 
   // Trigger an illegal instr exception when:
   // * unimplemented csr is being read/written
   // * csr access is illegal
-  csrExceptionVec(illegalInstr) := isIllegalAddr || isIllegalAccess || isIllegalPrivOp
+  csrExceptionVec(illegalInstr) :=
+    cfIn.exceptionVec(illegalInstr) || isIllegalAddr || isIllegalAccess || isIllegalPrivOp
   cfOut.exceptionVec := csrExceptionVec
   cfOut.dasicsFaultReason :=   Mux((hasDasicsSEcallFault || hasDasicsUEcallFault) && cfIn.dasicsFaultReason < DasicsFaultReason.EcallDasicsFault,
                                  DasicsFaultReason.EcallDasicsFault, cfIn.dasicsFaultReason)
@@ -1236,7 +1252,7 @@ class CSR(implicit p: Parameters) extends FunctionUnit
   }
   csrio.isXRet := isXRetFlag
   private val retTargetReg = RegEnable(retTarget, isXRet && !illegalRetTarget)
-  private val illegalXret = RegEnable(illegalMret || illegalSret || illegalSModeSret, isXRet)
+  private val illegalXret = RegEnable(illegalMret || illegalSret || illegalSModeSret || illegalUret, isXRet)
 
   private val xtvec = Mux(delegS, Mux(delegU, utvec, stvec), mtvec)
   private val xtvecBase = xtvec(VAddrBits - 1, 2)

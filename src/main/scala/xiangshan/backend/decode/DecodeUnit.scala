@@ -639,6 +639,13 @@ class DecodeUnit(implicit p: Parameters) extends XSModule with DecodeUnitConstan
   // dasics decode check
   val dasicsEn = io.csrCtrl.dasics_enable
   val illegalDasics = ((ctrl_flow.instr === DASICSCALL_JR || ctrl_flow.instr === DASICSCALL_J) && (!dasicsEn || ctrl_flow.dasicsUntrusted)) // no dasicscall when dasics not enable / in untrusted zone 
+  // WFI is recorded by the ROB before it reaches the CSR execution unit.  Mark
+  // restricted instructions illegal here so an untrusted WFI cannot put the
+  // hart into the wait state.  SRET/URET are checked again in CSR before any
+  // architectural state is changed.
+  val illegalDasicsPrivilegedInstr = HasDasics.B && ctrl_flow.dasicsUntrusted && (
+    ctrl_flow.instr === SRET || ctrl_flow.instr === URET || ctrl_flow.instr === WFI
+  )
 
   // read src1~3 location
   cs.lsrc(0) := ctrl_flow.instr(RS1_MSB, RS1_LSB)
@@ -655,10 +662,11 @@ class DecodeUnit(implicit p: Parameters) extends XSModule with DecodeUnitConstan
 
   // fill in exception vector
   cf_ctrl.cf.exceptionVec := io.enq.ctrl_flow.exceptionVec
-  cf_ctrl.cf.exceptionVec(illegalInstr) := cs.selImm === SelImm.INVALID_INSTR
+  cf_ctrl.cf.exceptionVec(illegalInstr) :=
+    cs.selImm === SelImm.INVALID_INSTR || illegalDasicsPrivilegedInstr
 
   when (!io.csrCtrl.svinval_enable) {
-    val base_ii = cs.selImm === SelImm.INVALID_INSTR
+    val base_ii = cs.selImm === SelImm.INVALID_INSTR || illegalDasicsPrivilegedInstr
     val sinval = BitPat("b0001011_?????_?????_000_00000_1110011") === ctrl_flow.instr
     val w_inval = BitPat("b0001100_00000_00000_000_00000_1110011") === ctrl_flow.instr
     val inval_ir = BitPat("b0001100_00001_00000_000_00000_1110011") === ctrl_flow.instr

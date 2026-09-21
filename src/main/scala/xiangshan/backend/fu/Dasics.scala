@@ -303,7 +303,8 @@ trait DasicsCheckerMethod extends DasicsConst{
   def dasics_jump_in_bound(addr: UInt, boundHi:UInt, boundLo:UInt): Bool ={
     //warning VAddrBits may cause bug?
     val addrForComp = addr(addr.getWidth - 1, DasicsGrainBit)
-    (addrForComp >= boundLo(boundLo.getWidth - 1, DasicsGrainBit)) && (addrForComp < boundHi(boundHi.getWidth - 1, DasicsGrainBit))
+    (addrForComp >= boundLo(boundLo.getWidth - 1, DasicsGrainBit)) &&
+      (addrForComp <= boundHi(boundHi.getWidth - 1, DasicsGrainBit))
   }
 }
 
@@ -383,9 +384,12 @@ class DasicsBranchChecker(implicit p: Parameters) extends XSModule
   mainCfg.gen(dasics_main_cfg)
   private val boundLo = Mux(io.mode === ModeS, dasics_smain_bound_lo, dasics_umain_bound_lo)
   private val boundHi = Mux(io.mode === ModeS, dasics_smain_bound_hi, dasics_umain_bound_hi)
+  private val mainBoundsValid =
+    boundLo(VAddrBits - 1, DasicsGrainBit) <= boundHi(VAddrBits - 1, DasicsGrainBit)
 
   private val branchUntrusted = ((io.mode === ModeU && mainCfg.uEnable && !mainCfg.closeUJumpFault) || 
                                  (io.mode === ModeS && mainCfg.sEnable && !mainCfg.closeSJumpFault)) &&
+                                mainBoundsValid &&
                                 !dasics_jump_in_bound(
                                 addr = io.lastBranch, boundHi = boundHi(VAddrBits - 1, 0), boundLo = boundLo(VAddrBits - 1, 0)
                                 )
@@ -452,6 +456,9 @@ class DasicsMainBound(implicit p: Parameters) extends XSBundle with DasicsConst 
     // diff{Lo,Hi}: (VAddrBits, DasicsGrainBit) (with a sign bit)
     val diffLo = boundLo -& startBlock
     val diffHi = boundHi -& startBlock
+    // Main-zone endpoints are inclusive.  Reuse the existing mask generator
+    // with an exclusive endpoint one DASICS grain above boundHi.
+    val diffHiExclusive = diffHi + 1.U
 
     val fetchBlock = FetchWidth * 4
     val fetchGrain = log2Ceil(fetchBlock) // MinimalConfig: 4; DefConfig: 8
@@ -460,11 +467,11 @@ class DasicsMainBound(implicit p: Parameters) extends XSBundle with DasicsConst 
 
     // detect edge cases
     val loClose = diffLo(VAddrBits - DasicsGrainBit, fetchGrain - DasicsGrainBit + 1) === 0.U
-    val hiClose = diffHi(VAddrBits - DasicsGrainBit, fetchGrain - DasicsGrainBit + 1) === 0.U
+    val hiClose = diffHiExclusive(VAddrBits - DasicsGrainBit, fetchGrain - DasicsGrainBit + 1) === 0.U
 
     // get the low bits (fetchGrain, 0)
     val diffLoLSB = diffLo(fetchGrain - DasicsGrainBit, 0)
-    val diffHiLSB = diffHi(fetchGrain - DasicsGrainBit, 0)
+    val diffHiLSB = diffHiExclusive(fetchGrain - DasicsGrainBit, 0)
 
     val maskGen = 0.U((numDasicsBlocks + 1).W) // MinConf: 000; DefConf: 00000
     val loBlockMask = (~maskGen << diffLoLSB)(numDasicsBlocks, 0).asBools
@@ -482,7 +489,8 @@ class DasicsMainBound(implicit p: Parameters) extends XSBundle with DasicsConst 
     val hiMask = Mux(
       diffHi(VAddrBits - DasicsGrainBit),
       0.U((FetchWidth * 2).W),  // boundHi < startAddr
-      Mux(hiClose, hiCloseMask, Fill(FetchWidth * 2, 1.U(1.W)))
+      Mux(boundHi.andR, Fill(FetchWidth * 2, 1.U(1.W)),
+        Mux(hiClose, hiCloseMask, Fill(FetchWidth * 2, 1.U(1.W))))
     )
 
     VecInit((~(loMask & hiMask)).asBools) // tags mean untrusted, so revert them
@@ -529,8 +537,9 @@ class DasicsTagger(implicit p: Parameters) extends XSModule with HasCSRConst {
   private val boundHi = Mux(io.mode === ModeS,dasics_smain_bound_hi,dasics_umain_bound_hi)
   mainBound.gen(boundLo, boundHi)
   private val cmpTags = mainBound.getPcTags(io.addr)
+  private val mainBoundsValid = mainBound.boundLo <= mainBound.boundHi
   io.notTrusted := Mux(
-    io.mode === ModeU && mainCfg.uEnable || io.mode === ModeS && mainCfg.sEnable,
+    mainBoundsValid && (io.mode === ModeU && mainCfg.uEnable || io.mode === ModeS && mainCfg.sEnable),
     cmpTags,
     VecInit(Seq.fill(FetchWidth * 2)(false.B))
   )
