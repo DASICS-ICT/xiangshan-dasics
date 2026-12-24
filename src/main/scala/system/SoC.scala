@@ -41,6 +41,7 @@ case class SoCParameters
   PAddrBits: Int = 36,
   extIntrs: Int = 64,
   L3NBanks: Int = 4,
+  FPGALatency: Int = 200,
   L3CacheParamsOpt: Option[HCCacheParameters] = Some(HCCacheParameters(
     name = "l3",
     level = 3,
@@ -161,12 +162,8 @@ trait HaveAXI4MemPort {
     TLBuffer.chainNode(3, name = Some("PeripheralXbar_to_MemXbar_buffer")) :=
     peripheralXbar
 
-  val FPGALatency = 200
-  val buffers = Seq.fill(FPGALatency/2){ TLBuffer() }
-  (buffers.init zip buffers.tail) foreach { case (curr, succ) =>
-    curr := succ
-  }
-  println(s"add dummy delay ${buffers.size * 2}")
+  require(soc.FPGALatency >= 0 && soc.FPGALatency % 2 == 0)
+  println(s"add dummy delay ${soc.FPGALatency}")
 
   memAXI4SlaveNode :=
     AXI4Buffer() :=
@@ -176,9 +173,7 @@ trait HaveAXI4MemPort {
     AXI4UserYanker() :=
     AXI4Deinterleaver(L3BlockSize) :=
     TLToAXI4() :=
-    buffers.head
-
-  buffers.last :=
+    TLBuffer.chainNode(soc.FPGALatency / 2) :=
     TLSourceShrinker(64) :=
     TLWidthWidget(L3OuterBusWidth / 8) :=
     TLBuffer.chainNode(2) :=

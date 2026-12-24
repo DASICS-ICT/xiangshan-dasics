@@ -499,3 +499,10 @@ class NanHuGdevFPGASCConfig(n: Int = 1) extends Config(
       boundReplacement = BoundReplacementParams(BoundReplacementPolicy.SecondChance)))
   })
 )
+
+// NexST supplies the memory delay after the AXI port in this configuration.
+class NanHuGdevExternalDelayConfig(n: Int = 1) extends Config(
+  new NanHuGdevFPGAConfig(n).alter((site, here, up) => {
+    case SoCParamsKey => up(SoCParamsKey).copy(FPGALatency = 0)
+  })
+)
