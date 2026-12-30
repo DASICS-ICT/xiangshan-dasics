@@ -26,10 +26,10 @@ import xiangshan.cache.mmu.{TlbCmd, TlbRequestIO}
 import difftest._
 import xiangshan.ExceptionNO._
 import xiangshan.backend.fu.PMPRespBundle
-import xiangshan.backend.fu.util.SdtrigExt
+import xiangshan.backend.fu.util.{HasCSRConst, SdtrigExt}
 import xiangshan.backend.fu.DasicsFaultReason
-import xiangshan.backend.fu.DasicsConst
-class AtomicsUnit(implicit p: Parameters) extends XSModule with MemoryOpConstants with SdtrigExt with DasicsConst{
+import xiangshan.backend.fu.{DasicsConst, DasicsOp, DasicsReqBundle, DasicsRespBundle}
+class AtomicsUnit(implicit p: Parameters) extends XSModule with MemoryOpConstants with SdtrigExt with DasicsConst with HasCSRConst {
   val io = IO(new Bundle() {
     val hartId = Input(UInt(8.W))
     val in            = Flipped(Decoupled(new ExuInput))
@@ -37,6 +37,8 @@ class AtomicsUnit(implicit p: Parameters) extends XSModule with MemoryOpConstant
     val out           = Decoupled(new ExuOutput)
     val dcache        = new AtomicWordIO
     val dtlb          = new TlbRequestIO(2)
+    val dasicsReq = ValidIO(new DasicsReqBundle)
+    val dasicsResp = Flipped(new DasicsRespBundle)
     val pmpResp       = Flipped(new PMPRespBundle())
     val rsIdx         = Input(UInt(log2Up(IssQueSize).W))
     val flush_sbuffer = new SbufferFlushBundle
@@ -58,6 +60,17 @@ class AtomicsUnit(implicit p: Parameters) extends XSModule with MemoryOpConstant
   val dasicsFReasonReg = RegInit(0.U(DasicsFaultWidth.W))
   val atom_override_xtval = RegInit(false.B)
   val isLr = in.uop.ctrl.fuOpType === LSUOpType.lr_w || in.uop.ctrl.fuOpType === LSUOpType.lr_d
+  val isSc = in.uop.ctrl.fuOpType === LSUOpType.sc_w || in.uop.ctrl.fuOpType === LSUOpType.sc_d
+
+  // The one-cycle check runs alongside PMP, only after a resolved translation.
+  io.dasicsReq.valid := state === s_tlb && io.dtlb.resp.fire && !io.dtlb.resp.bits.miss
+  io.dasicsReq.bits.addr := in.src(0)
+  io.dasicsReq.bits.size := LSUOpType.size(in.uop.ctrl.fuOpType)
+  io.dasicsReq.bits.inUntrustedZone := in.uop.cf.dasicsUntrusted
+  io.dasicsReq.bits.operation := Mux(isLr, DasicsOp.read, Mux(isSc, DasicsOp.write, DasicsOp.amo))
+  io.dasicsReq.bits.atomics := true.B
+  io.dasicsReq.bits.cacheBlock := false.B
+  io.dasicsReq.bits.cboManage := false.B
   // paddr after translation
   val paddr = Reg(UInt())
   val vaddr = in.src(0)
@@ -98,6 +111,8 @@ class AtomicsUnit(implicit p: Parameters) extends XSModule with MemoryOpConstant
   when (state === s_invalid) {
     io.in.ready := true.B
     when (io.in.fire) {
+      exceptionVec := 0.U.asTypeOf(ExceptionVec())
+      dasicsFReasonReg := DasicsFaultReason.noDasicsFault
       in := io.in.bits
       in.src(1) := in.src(1) // leave src2 unchanged
       state := s_tlb
@@ -152,10 +167,10 @@ class AtomicsUnit(implicit p: Parameters) extends XSModule with MemoryOpConstant
 
       val PKPFReason = Mux(io.dtlb.resp.bits.excp(0).pkf.st,DasicsFaultReason.StoreMPKFault,DasicsFaultReason.LoadMPKFault)
       
-      when (io.dtlb.resp.bits.excp(0).pkf.ld || io.dtlb.resp.bits.excp(0).pkf.st) {
-        exceptionVec(dasicsUCheckFault) := io.in.bits.uop.cf.exceptionVec(dasicsUCheckFault) || io.dtlb.resp.bits.excp(0).pkf.isUser
-        exceptionVec(dasicsSCheckFault) := io.in.bits.uop.cf.exceptionVec(dasicsSCheckFault) || !io.dtlb.resp.bits.excp(0).pkf.isUser
-        dasicsFReasonReg := Mux(PKPFReason > io.in.bits.uop.cf.dasicsFaultReason, PKPFReason, io.in.bits.uop.cf.dasicsFaultReason)
+      when (!io.dtlb.resp.bits.miss && (io.dtlb.resp.bits.excp(0).pkf.ld || io.dtlb.resp.bits.excp(0).pkf.st)) {
+        exceptionVec(dasicsUCheckFault) := in.uop.cf.exceptionVec(dasicsUCheckFault) || io.dtlb.resp.bits.excp(0).pkf.isUser
+        exceptionVec(dasicsSCheckFault) := in.uop.cf.exceptionVec(dasicsSCheckFault) || !io.dtlb.resp.bits.excp(0).pkf.isUser
+        dasicsFReasonReg := Mux(PKPFReason > in.uop.cf.dasicsFaultReason, PKPFReason, in.uop.cf.dasicsFaultReason)
       }
       // exceptionVec(pkuLoadPageFault)    := io.dtlb.resp.bits.excp(0).pkf.ld &&  io.dtlb.resp.bits.excp(0).pkf.isUser
       // exceptionVec(pkuStorePageFault)   := io.dtlb.resp.bits.excp(0).pkf.st &&  io.dtlb.resp.bits.excp(0).pkf.isUser
@@ -192,7 +207,13 @@ class AtomicsUnit(implicit p: Parameters) extends XSModule with MemoryOpConstant
       exceptionVec(storeAccessFault) || exceptionVec(loadAccessFault) ||
       ((exceptionVec(dasicsUCheckFault) || exceptionVec(dasicsSCheckFault)) && (dasicsFReasonReg === DasicsFaultReason.LoadMPKFault || dasicsFReasonReg === DasicsFaultReason.StoreMPKFault))
     val exception_pa = pmp.st || pmp.ld
-    when (exception_va || exception_pa) {
+    val denied = io.dasicsResp.dasics_fault =/= DasicsFaultReason.noDasicsFault
+    when (denied && !exception_va && !exception_pa) {
+      exceptionVec(dasicsUCheckFault) := io.dasicsResp.mode === ModeU
+      exceptionVec(dasicsSCheckFault) := io.dasicsResp.mode === ModeS
+      dasicsFReasonReg := io.dasicsResp.dasics_fault
+    }
+    when (exception_va || exception_pa || denied) {
       state := s_finish
       out_valid := true.B
       atom_override_xtval := true.B
@@ -336,6 +357,10 @@ class AtomicsUnit(implicit p: Parameters) extends XSModule with MemoryOpConstant
 
   when (io.redirect.valid) {
     atom_override_xtval := false.B
+  }
+
+  when (exceptionVec(dasicsUCheckFault) || exceptionVec(dasicsSCheckFault)) {
+    assert(!io.dcache.req.valid && !io.flush_sbuffer.valid)
   }
 
   // atomic trigger

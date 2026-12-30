@@ -337,14 +337,15 @@ class CSR(implicit p: Parameters) extends FunctionUnit
 
   // DASICS Mapping
   val dasicsMainCfg: UInt = RegInit(UInt(XLEN.W), 0.U)
-  val dasicsSMainCfgMask: UInt = "h3ff".U(XLEN.W)
-  val dasicsUMainCfgMask: UInt = "h3e".U(XLEN.W)
+  val dasicsSMainCfgMask: UInt = sMainCfgMask
+  val dasicsUMainCfgMask: UInt = uMainCfgMask
   val dasicsSMainBoundLo, dasicsSMainBoundHi = RegInit(UInt(XLEN.W), 0.U)
   val dasicsUMainBoundLo, dasicsUMainBoundHi = RegInit(UInt(XLEN.W), 0.U)
 
   val dasicsCfg = Wire(new DasicsMainCfg())
   dasicsCfg.gen(dasicsMainCfg)
-  csrio.customCtrl.dasics_enable := dasicsCfg.uEnable
+  csrio.customCtrl.dasics_enable := HasDasics.B && (
+    privilegeMode === ModeS && dasicsCfg.sEnable || privilegeMode === ModeU && dasicsCfg.uEnable)
 
   val dasicsMainCallReg: UInt = RegInit(UInt(XLEN.W), 0.U)
   val dasicsReturnPcReg: UInt = RegInit(UInt(XLEN.W), 0.U)
@@ -355,11 +356,11 @@ class CSR(implicit p: Parameters) extends FunctionUnit
   val dasicsMapping: Map[Int, (UInt, UInt, UInt => UInt, UInt, UInt => UInt)] = DasicsGenMemMapping(
     mem_init = DasicsMemInit, memCfgBase = DasicsLibCfgBase, memBoundBase = DasicsLibBoundBase, memEntries = dasicsMemBoundRegs
   ) ++ DasicsGenJumpMapping(
-    jump_init = DasicsMemInit, jumpCfgBase = DasicsJmpCfgBase, jumpBoundBase = DasicsJmpBoundBase, jumpEntries = dasicsJumpBoundRegs
+    jump_init = DasicsJumpInit, jumpCfgBase = DasicsJmpCfgBase, jumpBoundBase = DasicsJmpBoundBase, jumpEntries = dasicsJumpBoundRegs
   ) ++ Map(
     MaskedRegMap(DasicsSMainCfg, dasicsMainCfg, dasicsSMainCfgMask),
-    MaskedRegMap(DasicsSMainBoundLo, dasicsSMainBoundLo),
-    MaskedRegMap(DasicsSMainBoundHi, dasicsSMainBoundHi),
+    MaskedRegMap(DasicsSMainBoundLo, dasicsSMainBoundLo, ~7.U(XLEN.W)),
+    MaskedRegMap(DasicsSMainBoundHi, dasicsSMainBoundHi, ~7.U(XLEN.W)),
     MaskedRegMap(DasicsUMainCfg, dasicsMainCfg, wmask = dasicsUMainCfgMask, rmask = dasicsUMainCfgMask),
     MaskedRegMap(DasicsUMainBoundLo, dasicsUMainBoundLo),
     MaskedRegMap(DasicsUMainBoundHi, dasicsUMainBoundHi),
@@ -805,14 +806,26 @@ class CSR(implicit p: Parameters) extends FunctionUnit
   val accessPermitted = !(addr === Satp.U && tvmNotPermit)
   csrio.disableSfence := tvmNotPermit
 
-  // general CSR wen check
-  val wen = valid && func =/= CSROpType.jmp && (addr=/=Satp.U || satpLegalMode)
+  // CSRRS/CSRRC only request a write when rs1 is not x0, even if that
+  // register happens to contain zero.  The immediate forms use zimm instead.
+  // CSRRW/CSRRWI always request a write, including rs1/zimm == 0.
+  val csrSourceNonZero = cfIn.instr(19, 15).orR
+  val csrWriteRequested =
+    func === CSROpType.wrt || func === CSROpType.wrti ||
+    ((func === CSROpType.set || func === CSROpType.clr ||
+      func === CSROpType.seti || func === CSROpType.clri) && csrSourceNonZero)
+  val wen = valid && csrWriteRequested && (addr =/= Satp.U || satpLegalMode)
   val dcsrPermitted = dcsrPermissionCheck(addr, false.B, debugMode)
   val triggerPermitted = triggerPermissionCheck(addr, true.B, debugMode) // todo dmode
   val modePermitted = csrAccessPermissionCheck(addr, false.B, privilegeMode) && dcsrPermitted && triggerPermitted
   val perfcntPermitted = perfcntPermissionCheck(addr, privilegeMode, mcounteren, scounteren)
   val dasicsPermitted = !(CSROpType.needAccess(func) && addrInProtection && isUntrusted)
-  val permitted = Mux(addrInPerfCnt, perfcntPermitted, modePermitted) && accessPermitted && dasicsPermitted
+  // Preserve normal FP CSR access for an S component only with FS enabled.
+  val fpCSR = addr === Fflags.U || addr === Frm.U || addr === Fcsr.U
+  val untrustedS = HasDasics.B && privilegeMode === ModeS && isUntrusted
+  val untrustedSAccessDenied = untrustedS && Mux(fpCSR, !mstatusStruct.fs.orR, csrWriteRequested)
+  val permitted = Mux(addrInPerfCnt, perfcntPermitted, modePermitted) &&
+    accessPermitted && dasicsPermitted && !untrustedSAccessDenied
 
   MaskedRegMap.generate(mapping, addr, rdata, wen && permitted, wdata)
   io.out.bits.data := rdata
@@ -925,7 +938,7 @@ class CSR(implicit p: Parameters) extends FunctionUnit
 
   // Illegal priviledged instruction check
   val isIllegalAddr = valid && CSROpType.needAccess(func) && MaskedRegMap.isIllegalAddr(mapping, addr)
-  val isIllegalAccess = wen && !permitted
+  val isIllegalAccess = valid && CSROpType.needAccess(func) && !permitted
   val isIllegalPrivOp = illegalMret || illegalSret || illegalSModeSret || illegalUret || illegalWFI
 
   // expose several csr bits for tlb
@@ -938,12 +951,12 @@ class CSR(implicit p: Parameters) extends FunctionUnit
 
   // Branch control
   val retTarget = WireInit(0.U)
-  val resetSatp = addr === Satp.U && wen // write to satp will cause the pipeline be flushed
-  val w_fcsr_change_rm = wen && addr === Fcsr.U && wdata(7, 5) =/= fcsr(7, 5)
-  val w_frm_change_rm = wen && addr === Frm.U && wdata(2, 0) =/= fcsr(7, 5)
+  val resetSatp = addr === Satp.U && wen && permitted // write to satp will cause the pipeline be flushed
+  val w_fcsr_change_rm = wen && permitted && addr === Fcsr.U && wdata(7, 5) =/= fcsr(7, 5)
+  val w_frm_change_rm = wen && permitted && addr === Frm.U && wdata(2, 0) =/= fcsr(7, 5)
   val frm_change = w_fcsr_change_rm || w_frm_change_rm
   val isXRet = valid && func === CSROpType.jmp && !isEcall && !isEbreak
-  flushPipe := resetSatp || frm_change || isXRet || frontendTriggerUpdate || (addrInDasics && wen)
+  flushPipe := resetSatp || frm_change || isXRet || frontendTriggerUpdate || (addrInDasics && wen && permitted)
 
   private val illegalRetTarget = WireInit(false.B)
 
@@ -1019,16 +1032,12 @@ class CSR(implicit p: Parameters) extends FunctionUnit
   // raise a debug exception waiting to enter debug mode, instead of a breakpoint exception
   val raiseDebugException = !debugMode && isEbreak && ebreakEnterDebugMode
 
-  val dasics_main_cfg = Wire(new DasicsMainCfg);
-  dasics_main_cfg.gen(dasicsMainCfg);
-
   val csrExceptionVec = WireInit(cfIn.exceptionVec)
-  // CSET/CUET are legacy bits: they no longer bypass an ECALL fault from an
-  // enabled untrusted S/U domain.
+  // CSET selects an ordinary S ECALL. Preserve V3's existing U policy.
   val hasDasicsUEcallFault =
     HasDasics.B && privilegeMode === ModeU && io.in.valid && isEcall && isUntrusted
   val hasDasicsSEcallFault =
-    HasDasics.B && privilegeMode === ModeS && io.in.valid && isEcall && isUntrusted
+    untrustedS && valid && isEcall && dasicsCfg.sEnable && !dasicsCfg.closeSEcallFault
   csrExceptionVec(breakPoint) := io.in.valid && isEbreak
   csrExceptionVec(ecallM) := privilegeMode === ModeM && io.in.valid && isEcall
   csrExceptionVec(ecallS) := privilegeMode === ModeS && io.in.valid && isEcall && !hasDasicsSEcallFault
@@ -1215,7 +1224,7 @@ class CSR(implicit p: Parameters) extends FunctionUnit
     val tval = Mux(
       RegNext(RegNext((hasDasicsUJumpFault || hasDasicsSJumpFault) && csrio.exception.bits.uop.cf.lastBranch.valid)),
       // for dasics fetch faults, epc is the last branch, tval is this instr
-      RegNext(RegNext(csrio.exception.bits.uop.cf.pc)),
+      RegNext(RegNext(iexceptionPC)),
       Mux(
         RegNext(RegNext(hasInstrPageFault || hasInstrAccessFault)),
         RegNext(RegNext(Mux(
@@ -1278,6 +1287,7 @@ class CSR(implicit p: Parameters) extends FunctionUnit
     val dcsrNew = WireInit(dcsr.asTypeOf(new DcsrStruct))
     val debugModeNew = WireInit(debugMode)
     val lastBranchInfo = WireInit(csrio.exception.bits.uop.cf.lastBranch)
+    val branchPC = Mux(ivmEnable, SignExt(lastBranchInfo.bits, XLEN), lastBranchInfo.bits)
     val hasDasicsBrFault = (hasDasicsUJumpFault || hasDasicsSJumpFault) && lastBranchInfo.valid
     val hasDasicsBrIntr = hasDasicsJumpIntr && lastBranchInfo.valid
     when (hasDebugTrap && !debugMode) {
@@ -1306,7 +1316,7 @@ class CSR(implicit p: Parameters) extends FunctionUnit
       // for branch faults, epc is the last branch; if interrupt occurs at the same time, also rewind
       uepc := Mux(
         hasDasicsBrFault || hasDasicsBrIntr,
-        lastBranchInfo.bits,
+        branchPC,
         Mux(hasInstrPageFault || hasInstrAccessFault, iexceptionPC, dexceptionPC)
       )
       mstatusNew.pie.u := mstatusOld.ie.u
@@ -1317,7 +1327,7 @@ class CSR(implicit p: Parameters) extends FunctionUnit
       scause := causeNO
       sepc := Mux(
         hasDasicsBrFault || hasDasicsBrIntr,
-        lastBranchInfo.bits,
+        branchPC,
         Mux(hasInstrPageFault || hasInstrAccessFault, iexceptionPC, dexceptionPC)
       )
       mstatusNew.spp := privilegeMode
@@ -1329,7 +1339,7 @@ class CSR(implicit p: Parameters) extends FunctionUnit
       mcause := causeNO
       mepc := Mux(
         hasDasicsBrFault || hasDasicsBrIntr,
-        lastBranchInfo.bits,
+        branchPC,
         Mux(hasInstrPageFault || hasInstrAccessFault, iexceptionPC, dexceptionPC)
       )
       mstatusNew.mpp := privilegeMode

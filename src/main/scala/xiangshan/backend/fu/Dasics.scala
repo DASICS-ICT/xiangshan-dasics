@@ -12,7 +12,9 @@ import xiangshan.backend.fu.util.HasCSRConst
 trait DasicsConst {
   val NumDasicsMemBounds  = 16  // For load/store
   val NumDasicsJumpBounds = 4   // For jal/jalr
-  val DasicsFaultWidth    = 3 
+  val DasicsFaultWidth    = 3
+  def sMainCfgMask: UInt = "h3fff".U(64.W)
+  def uMainCfgMask: UInt = "hc3e".U(64.W)
   // 8 bytes of granularity
   val DasicsGrain         = 8
   val DasicsGrainBit      = log2Ceil(DasicsGrain)   
@@ -22,6 +24,7 @@ object DasicsOp{
   def read   = "b00".U
   def write  = "b01".U
   def jump   = "b10".U
+  def amo    = "b11".U
 
   def apply() = UInt(2.W)
   def isWrite(op:UInt) = op === write
@@ -74,18 +77,18 @@ class DasicsEntry(implicit p: Parameters) extends XSBundle with DasicsConst {
   // Lowest bits read/write as 0
   def boundRegMask: UInt = (~(DasicsGrain - 1).U(XLEN.W)).asUInt
 
-  // Only check bounds, not checking permission
-  // bounds are 8-byte aligned
-  def boundMatch(addr: UInt): Bool = {
-    val addrForComp = addr(VAddrBits - 1, DasicsGrainBit)
-    (addrForComp >= boundLo(VAddrBits - 1, DasicsGrainBit)) && (addrForComp < boundHi(VAddrBits - 1, DasicsGrainBit))
+  // Preserve the V3 user address width. Supervisor data bounds use XLEN.
+  def covers(first: UInt, last: UInt, isS: Bool): Bool = {
+    def grain(addr: UInt): UInt =
+      Cat(Mux(isS, addr(XLEN - 1, VAddrBits), 0.U), addr(VAddrBits - 1, DasicsGrainBit))
+    grain(first) >= grain(boundLo) && grain(last) < grain(boundHi)
   }
 
   // assign values (bounds parameter are XLEN-length)
   def gen(cfg: DasicsConfig, boundLo: UInt, boundHi: UInt): Unit = {
     this.cfg := cfg
-    this.boundLo := Cat(boundLo(VAddrBits - 1, DasicsGrainBit),0.U(DasicsGrainBit.W))
-    this.boundHi := Cat(boundHi(VAddrBits - 1, DasicsGrainBit),0.U(DasicsGrainBit.W))
+    this.boundLo := boundLo & boundRegMask
+    this.boundHi := boundHi & boundRegMask
   }
 }
 
@@ -219,9 +222,13 @@ class DasicsMemIO(implicit p: Parameters) extends XSBundle with DasicsConst {
   val mainCfg = Output(new DasicsMainCfg)
 }
 class DasicsReqBundle(implicit p: Parameters) extends XSBundle with DasicsConst {
-  val addr = Output(UInt(VAddrBits.W))
+  val addr = Output(UInt(XLEN.W))
   val inUntrustedZone = Output(Bool())
   val operation = Output(DasicsOp())
+  val size = Output(UInt(2.W))
+  val atomics = Output(Bool())
+  val cacheBlock = Output(Bool())
+  val cboManage = Output(Bool())
 }
 
 class DasicsRespBundle(implicit p: Parameters) extends XSBundle with DasicsConst{
@@ -241,14 +248,7 @@ class DasicsMemCheckerIO(implicit p: Parameters) extends XSBundle with DasicsCon
   val req       = Flipped(Valid(new DasicsReqBundle()))
   val resp      = new DasicsRespBundle()
 
-  //connect for every Dasics request
-  def connect(addr:UInt, inUntrustedZone:Bool, operation: UInt, entries: Vec[DasicsEntry], mainCfg: DasicsMainCfg): Unit = {
-    this.req.bits.addr := addr
-    this.req.bits.inUntrustedZone := inUntrustedZone
-    this.req.bits.operation := operation
-    this.resource := entries
-    this.mainCfg := mainCfg
-  }
+
 }
 
 class MemDasics(implicit p: Parameters) extends XSModule with DasicsMethod with HasCSRConst {
@@ -264,8 +264,8 @@ class MemDasics(implicit p: Parameters) extends XSModule with DasicsMethod with 
   mainCfg.gen(dasics_main_cfg)
 
   val dasics_config_mapping = Map(
-    MaskedRegMap(DasicsSMainCfg, dasics_main_cfg, "h3ff".U(XLEN.W)),
-    MaskedRegMap(DasicsUMainCfg, dasics_main_cfg, "h3e".U(XLEN.W))
+    MaskedRegMap(DasicsSMainCfg, dasics_main_cfg, sMainCfgMask),
+    MaskedRegMap(DasicsUMainCfg, dasics_main_cfg, uMainCfgMask)
   )
 
   val rdata: UInt = Wire(UInt(XLEN.W))
@@ -277,22 +277,6 @@ class MemDasics(implicit p: Parameters) extends XSModule with DasicsMethod with 
  }
 
 trait DasicsCheckerMethod extends DasicsConst{
-  //def dasics_check(addr:UInt, isUntrustedZone: Bool, op: UInt, Dasics: Vec[DasicsEntry]): Bool
-  def dasics_mem_check(req: Valid[DasicsReqBundle], dasics: Vec[DasicsEntry]): Bool = {
-    val inBoundVec = VecInit(dasics.map(entry => entry.cfg.valid && entry.boundMatch(req.bits.addr)))
-    val boundMatchVec = dasics.zipWithIndex.map{case(entry, index)=>
-      inBoundVec(index) && ( DasicsOp.isRead(req.bits.operation) &&  entry.cfg.r || DasicsOp.isWrite(req.bits.operation) && entry.cfg.w )
-    }
-    !boundMatchVec.reduce(_ || _) && req.bits.inUntrustedZone && req.valid
-  }
-
-  def dasics_jump_check(req: Valid[DasicsReqBundle], dasics: Vec[DasicsJumpEntry]): Bool = {
-    val inBoundVec = VecInit(dasics.map(entry => entry.cfg.valid && entry.boundMatch(req.bits.addr)))
-    val boundMatchVec = dasics.zipWithIndex.map{case(entry, index)=>
-      inBoundVec(index) &&  DasicsOp.isJump(req.bits.operation)
-    }
-    !boundMatchVec.reduce(_ || _) && req.bits.inUntrustedZone && req.valid
-  }
   def dasics_jump_check(addr: UInt, dasics: Vec[DasicsJumpEntry]): Bool = {
     val inBoundVec = VecInit(dasics.map(entry => entry.cfg.valid && entry.boundMatch(addr)))
     val boundMatchVec = dasics.zipWithIndex.map{case(entry, index)=>
@@ -300,12 +284,7 @@ trait DasicsCheckerMethod extends DasicsConst{
     }
     !boundMatchVec.reduce(_ || _)
   }
-  def dasics_jump_in_bound(addr: UInt, boundHi:UInt, boundLo:UInt): Bool ={
-    //warning VAddrBits may cause bug?
-    val addrForComp = addr(addr.getWidth - 1, DasicsGrainBit)
-    (addrForComp >= boundLo(boundLo.getWidth - 1, DasicsGrainBit)) &&
-      (addrForComp <= boundHi(boundHi.getWidth - 1, DasicsGrainBit))
-  }
+
 }
 
 
@@ -316,32 +295,37 @@ class DasicsMemChecker(implicit p: Parameters) extends XSModule
 {
   val io = IO(new DasicsMemCheckerIO)
 
-  val req = io.req
-  val dasics_entries = io.resource
+  // A single entry must cover the entire access, including a full CBO line.
+  private val req = io.req.bits
+  private val isS = io.mode === ModeS
+  private val lineMask = (CacheLineSize / 8 - 1).U(XLEN.W)
+  private val first = Mux(req.cacheBlock, req.addr & ~lineMask, req.addr)
+  private val lastOffset = (1.U(4.W) << req.size) - 1.U
+  private val last = Mux(req.cacheBlock, req.addr | lineMask, req.addr + lastOffset)
+  private val read = DasicsOp.isRead(req.operation)
+  private val amo = req.operation === DasicsOp.amo
+  private val allowed = io.resource.map { entry =>
+    val permission = Mux(req.cacheBlock,
+      entry.cfg.write || (req.cboManage && entry.cfg.read),
+      Mux(amo, entry.cfg.read && entry.cfg.write, Mux(read, entry.cfg.read, entry.cfg.write)))
+    entry.cfg.valid && permission && entry.covers(first, last, isS)
+  }.reduce(_ || _)
 
-  val dasics_mem_fault = RegInit(false.B)
-  val dasics_req_read  = RegInit(false.B)
-  val dasics_req_write = RegInit(false.B)
-
-  when(io.req.valid){
-    dasics_mem_fault := dasics_mem_check(req, dasics_entries)
-    dasics_req_read  := DasicsOp.isRead(req.bits.operation)
-    dasics_req_write := DasicsOp.isWrite(req.bits.operation)
-  }
-
-  when(dasics_req_write && dasics_mem_fault && 
-        ((io.mode === ModeU && io.mainCfg.uEnable && !io.mainCfg.closeUStoreFault) ||
-        (io.mode === ModeS && io.mainCfg.sEnable && !io.mainCfg.closeSStoreFault))){
-    io.resp.dasics_fault := DasicsFaultReason.StoreDasicsFault
-  } 
-  .elsewhen (dasics_req_read && dasics_mem_fault && 
-        ((io.mode === ModeU && io.mainCfg.uEnable && !io.mainCfg.closeULoadFault) ||
-        (io.mode === ModeS && io.mainCfg.sEnable && !io.mainCfg.closeSLoadFault))){
-    io.resp.dasics_fault := DasicsFaultReason.LoadDasicsFault
-  }.otherwise{
-    io.resp.dasics_fault := DasicsFaultReason.noDasicsFault
-  }
-  io.resp.mode := io.mode
+  private val cfg = io.mainCfg
+  private val enabled = (isS && cfg.sEnable) || (io.mode === ModeU && cfg.uEnable)
+  private val closeLoad = Mux(isS, cfg.closeSLoadFault, cfg.closeULoadFault)
+  private val closeStore = Mux(isS, cfg.closeSStoreFault, cfg.closeUStoreFault)
+  private val closeAmo = Mux(isS, cfg.closeSAmoFault, cfg.closeUAmoFault)
+  private val closeCbo = Mux(isS, cfg.closeSCboFault, cfg.closeUCboFault)
+  // Like V5, LR/SC also honor the corresponding ordinary load/store control.
+  private val closed = Mux(req.cacheBlock, closeCbo,
+    (req.atomics && closeAmo) || (!amo && Mux(read, closeLoad, closeStore)))
+  private val wraps = Mux(isS, last < first, last(VAddrBits - 1, 0) < first(VAddrBits - 1, 0))
+  private val fault = io.req.valid && req.inUntrustedZone && enabled && !closed && (!allowed || wraps)
+  io.resp.dasics_fault := RegNext(Mux(fault,
+    Mux(read, DasicsFaultReason.LoadDasicsFault, DasicsFaultReason.StoreDasicsFault),
+    DasicsFaultReason.noDasicsFault), DasicsFaultReason.noDasicsFault)
+  io.resp.mode := RegEnable(io.mode, io.req.valid)
 }
 
 class DasicsBranchChecker(implicit p: Parameters) extends XSModule
@@ -369,10 +353,10 @@ class DasicsBranchChecker(implicit p: Parameters) extends XSModule
     MaskedRegMap(DasicsMainCall, dasics_main_call),
     MaskedRegMap(DasicsReturnPc, dasics_return_pc),
     MaskedRegMap(DasicsActiveZoneReturnPc,dasics_azone_return_pc),
-    MaskedRegMap(DasicsSMainCfg, dasics_main_cfg, "h3ff".U(XLEN.W)),
+    MaskedRegMap(DasicsSMainCfg, dasics_main_cfg, sMainCfgMask),
     MaskedRegMap(DasicsSMainBoundLo, dasics_smain_bound_lo),
     MaskedRegMap(DasicsSMainBoundHi, dasics_smain_bound_hi),
-    MaskedRegMap(DasicsUMainCfg, dasics_main_cfg, "h3e".U(XLEN.W)),
+    MaskedRegMap(DasicsUMainCfg, dasics_main_cfg, uMainCfgMask),
     MaskedRegMap(DasicsUMainBoundLo, dasics_umain_bound_lo),
     MaskedRegMap(DasicsUMainBoundHi, dasics_umain_bound_hi)
   )
@@ -384,18 +368,17 @@ class DasicsBranchChecker(implicit p: Parameters) extends XSModule
   mainCfg.gen(dasics_main_cfg)
   private val boundLo = Mux(io.mode === ModeS, dasics_smain_bound_lo, dasics_umain_bound_lo)
   private val boundHi = Mux(io.mode === ModeS, dasics_smain_bound_hi, dasics_umain_bound_hi)
-  private val mainBoundsValid =
-    boundLo(VAddrBits - 1, DasicsGrainBit) <= boundHi(VAddrBits - 1, DasicsGrainBit)
-
-  private val branchUntrusted = ((io.mode === ModeU && mainCfg.uEnable && !mainCfg.closeUJumpFault) || 
+  private val mainBound = Wire(new DasicsMainBound)
+  mainBound.gen(boundLo, boundHi)
+  private val branchUntrusted = ((io.mode === ModeU && mainCfg.uEnable && !mainCfg.closeUJumpFault) ||
                                  (io.mode === ModeS && mainCfg.sEnable && !mainCfg.closeSJumpFault)) &&
-                                mainBoundsValid &&
-                                !dasics_jump_in_bound(
-                                addr = io.lastBranch, boundHi = boundHi(VAddrBits - 1, 0), boundLo = boundLo(VAddrBits - 1, 0)
-                                )
+    mainBound.untrusted(io.lastBranch, io.mode === ModeS)
   private val targetOutOfActive = dasics_jump_check(io.target, dasics)
+  private val canonicalTarget = SignExt(io.target, XLEN)
   private val illegalBranch = io.valid && branchUntrusted && targetOutOfActive &&
-    (io.target =/= dasics_return_pc) && (io.target =/= dasics_main_call) && (io.target =/= dasics_azone_return_pc)
+    (canonicalTarget =/= dasics_return_pc) &&
+    (canonicalTarget =/= dasics_main_call) &&
+    (canonicalTarget =/= dasics_azone_return_pc)
 
   io.resp.dasics_fault := Mux(
     illegalBranch,
@@ -405,6 +388,10 @@ class DasicsBranchChecker(implicit p: Parameters) extends XSModule
   io.resp.mode := io.mode
 }
 class DasicsMainCfg(implicit p: Parameters) extends XSBundle {
+  val closeSAmoFault = Bool()
+  val closeSCboFault = Bool()
+  val closeUAmoFault = Bool()
+  val closeUCboFault = Bool()
   val closeSJumpFault  = Bool()
   val closeSLoadFault   = Bool()
   val closeSStoreFault  = Bool()
@@ -432,6 +419,10 @@ class DasicsMainCfg(implicit p: Parameters) extends XSBundle {
   private val SENA = 0x0
 
   def gen(reg: UInt): Unit = {
+    this.closeSAmoFault := reg(13)
+    this.closeSCboFault := reg(12)
+    this.closeUAmoFault := reg(11)
+    this.closeUCboFault := reg(10)
     this.closeSJumpFault  := reg(CSFT)
     this.closeSLoadFault  := reg(CSLT)
     this.closeSStoreFault := reg(CSST)
@@ -449,16 +440,22 @@ class DasicsMainCfg(implicit p: Parameters) extends XSBundle {
 class DasicsMainBound(implicit p: Parameters) extends XSBundle with DasicsConst {
   val boundHi, boundLo = UInt((VAddrBits - DasicsGrainBit).W)
 
-  def getPcTags(startAddr: UInt): Vec[Bool] = {
+  // S uses [lo, hi), including an empty trusted set for inverted bounds.
+  // Preserve the existing inclusive U endpoint and inverted-range convention.
+  def untrusted(addr: UInt, isS: Bool): Bool = {
+    val block = addr(VAddrBits - 1, DasicsGrainBit)
+    Mux(isS, block < boundLo || block >= boundHi,
+      boundLo <= boundHi && (block < boundLo || block > boundHi))
+  }
+
+  def getPcTags(startAddr: UInt, isS: Bool): Vec[Bool] = {
     val startBlock = startAddr(VAddrBits - 1, DasicsGrainBit)
     val startOffset = startAddr(DasicsGrainBit - 1, 1) // instructions are 2-byte aligned
 
     // diff{Lo,Hi}: (VAddrBits, DasicsGrainBit) (with a sign bit)
     val diffLo = boundLo -& startBlock
     val diffHi = boundHi -& startBlock
-    // Main-zone endpoints are inclusive.  Reuse the existing mask generator
-    // with an exclusive endpoint one DASICS grain above boundHi.
-    val diffHiExclusive = diffHi + 1.U
+    val diffHiExclusive = Mux(isS, diffHi, diffHi + 1.U)
 
     val fetchBlock = FetchWidth * 4
     val fetchGrain = log2Ceil(fetchBlock) // MinimalConfig: 4; DefConfig: 8
@@ -489,7 +486,7 @@ class DasicsMainBound(implicit p: Parameters) extends XSBundle with DasicsConst 
     val hiMask = Mux(
       diffHi(VAddrBits - DasicsGrainBit),
       0.U((FetchWidth * 2).W),  // boundHi < startAddr
-      Mux(boundHi.andR, Fill(FetchWidth * 2, 1.U(1.W)),
+      Mux(!isS && boundHi.andR, Fill(FetchWidth * 2, 1.U(1.W)),
         Mux(hiClose, hiCloseMask, Fill(FetchWidth * 2, 1.U(1.W))))
     )
 
@@ -521,7 +518,7 @@ class DasicsTaggerIO(implicit p: Parameters) extends XSBundle {
 }
 
 // Tag every instruction as trusted/untrusted in frontend
-class DasicsTagger(implicit p: Parameters) extends XSModule with HasCSRConst {
+class DasicsTagger(implicit p: Parameters) extends XSModule with HasCSRConst with DasicsConst {
   val io: DasicsTaggerIO = IO(new DasicsTaggerIO())
 
   private val dasics_main_cfg = RegInit(UInt(XLEN.W), 0.U)
@@ -536,20 +533,20 @@ class DasicsTagger(implicit p: Parameters) extends XSModule with HasCSRConst {
   private val boundLo = Mux(io.mode === ModeS,dasics_smain_bound_lo,dasics_umain_bound_lo)
   private val boundHi = Mux(io.mode === ModeS,dasics_smain_bound_hi,dasics_umain_bound_hi)
   mainBound.gen(boundLo, boundHi)
-  private val cmpTags = mainBound.getPcTags(io.addr)
+  private val cmpTags = mainBound.getPcTags(io.addr, io.mode === ModeS)
   private val mainBoundsValid = mainBound.boundLo <= mainBound.boundHi
   io.notTrusted := Mux(
-    mainBoundsValid && (io.mode === ModeU && mainCfg.uEnable || io.mode === ModeS && mainCfg.sEnable),
+    (io.mode === ModeU && mainCfg.uEnable && mainBoundsValid) || (io.mode === ModeS && mainCfg.sEnable),
     cmpTags,
     VecInit(Seq.fill(FetchWidth * 2)(false.B))
   )
 
   val w = io.distribute_csr.w
   val mapping: Map[Int, (UInt, UInt, UInt => UInt, UInt, UInt => UInt)] = Map(
-    MaskedRegMap(DasicsSMainCfg, dasics_main_cfg, "h3ff".U(XLEN.W)),
+    MaskedRegMap(DasicsSMainCfg, dasics_main_cfg, sMainCfgMask),
     MaskedRegMap(DasicsSMainBoundLo, dasics_smain_bound_lo),
     MaskedRegMap(DasicsSMainBoundHi, dasics_smain_bound_hi),
-    MaskedRegMap(DasicsUMainCfg, dasics_main_cfg, "h3e".U(XLEN.W)),
+    MaskedRegMap(DasicsUMainCfg, dasics_main_cfg, uMainCfgMask),
     MaskedRegMap(DasicsUMainBoundLo, dasics_umain_bound_lo),
     MaskedRegMap(DasicsUMainBoundHi, dasics_umain_bound_hi)
   )

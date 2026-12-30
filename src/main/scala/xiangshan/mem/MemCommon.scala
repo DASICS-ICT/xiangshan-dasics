@@ -50,6 +50,9 @@ object genWdata {
 
 class LsPipelineBundle(implicit p: Parameters) extends XSBundle {
   val vaddr = UInt(VAddrBits.W)
+  // S-mode DASICS compares the effective address before the TLB truncates it.
+  val dasicsAddrHi = UInt((XLEN - VAddrBits).W)
+  def dasicsAddr: UInt = Cat(dasicsAddrHi, vaddr)
   val paddr = UInt(PAddrBits.W)
   // val func = UInt(6.W)
   val mask = UInt(8.W)
@@ -80,6 +83,7 @@ class LqWriteBundle(implicit p: Parameters) extends LsPipelineBundle {
 
   def fromLsPipelineBundle(input: LsPipelineBundle) = {
     vaddr := input.vaddr
+    dasicsAddrHi := input.dasicsAddrHi
     paddr := input.paddr
     mask := input.mask
     data := input.data

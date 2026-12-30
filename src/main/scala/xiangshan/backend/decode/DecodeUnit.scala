@@ -663,10 +663,10 @@ class DecodeUnit(implicit p: Parameters) extends XSModule with DecodeUnitConstan
   // fill in exception vector
   cf_ctrl.cf.exceptionVec := io.enq.ctrl_flow.exceptionVec
   cf_ctrl.cf.exceptionVec(illegalInstr) :=
-    cs.selImm === SelImm.INVALID_INSTR || illegalDasicsPrivilegedInstr
+    cs.selImm === SelImm.INVALID_INSTR || illegalDasics || illegalDasicsPrivilegedInstr
 
   when (!io.csrCtrl.svinval_enable) {
-    val base_ii = cs.selImm === SelImm.INVALID_INSTR || illegalDasicsPrivilegedInstr
+    val base_ii = cs.selImm === SelImm.INVALID_INSTR || illegalDasics || illegalDasicsPrivilegedInstr
     val sinval = BitPat("b0001011_?????_?????_000_00000_1110011") === ctrl_flow.instr
     val w_inval = BitPat("b0001100_00000_00000_000_00000_1110011") === ctrl_flow.instr
     val inval_ir = BitPat("b0001100_00001_00000_000_00000_1110011") === ctrl_flow.instr

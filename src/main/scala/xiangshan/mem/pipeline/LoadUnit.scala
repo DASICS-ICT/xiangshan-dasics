@@ -72,7 +72,7 @@ class LoadUnit_S0(implicit p: Parameters) extends XSModule with HasDCacheParamet
   require(LoadPipelineWidth == exuParameters.LduCnt)
 
   val imm12 = io.in.bits.uop.ctrl.imm(11, 0)
-  val s0_vaddr = WireInit(io.in.bits.src(0) + SignExt(imm12, VAddrBits))
+  val s0_vaddr = WireInit(io.in.bits.src(0) + SignExt(imm12, XLEN))
   val s0_mask = WireInit(genWmask(s0_vaddr, io.in.bits.uop.ctrl.fuOpType(1,0)))
   val s0_uop = WireInit(io.in.bits.uop)
 
@@ -133,6 +133,7 @@ class LoadUnit_S0(implicit p: Parameters) extends XSModule with HasDCacheParamet
 
   io.out.bits := DontCare
   io.out.bits.vaddr := s0_vaddr
+  io.out.bits.dasicsAddrHi := s0_vaddr(XLEN-1, VAddrBits)
   io.out.bits.mask := s0_mask
   io.out.bits.uop := s0_uop
   io.out.bits.uop.cf.exceptionVec(loadAddrMisaligned) := !addrAligned
@@ -219,11 +220,14 @@ class LoadUnit_S1(implicit p: Parameters) extends XSModule {
   io.loadViolationQueryReq.bits.paddr := s1_paddr_dup_lsu
   io.loadViolationQueryReq.bits.uop := s1_uop
 
-  //Dasics check
-  io.dasicsReq.valid := io.out.fire //TODO: temporarily assignment
-  io.dasicsReq.bits.addr := io.out.bits.vaddr //TODO: need for alignment?
+  io.dasicsReq.valid := io.out.fire
+  io.dasicsReq.bits.addr := io.out.bits.dasicsAddr
   io.dasicsReq.bits.inUntrustedZone := io.out.bits.uop.cf.dasicsUntrusted
+  io.dasicsReq.bits.size := LSUOpType.size(io.out.bits.uop.ctrl.fuOpType)
+  io.dasicsReq.bits.atomics := false.B
   io.dasicsReq.bits.operation := DasicsOp.read
+  io.dasicsReq.bits.cacheBlock := false.B
+  io.dasicsReq.bits.cboManage := false.B
 
   // Generate forwardMaskFast to wake up insts earlier
   val forwardMaskFast = io.lsq.forwardMaskFast.asUInt | io.sbuffer.forwardMaskFast.asUInt
@@ -325,7 +329,7 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper wi
   val s2_exception = ExceptionNO.selectByFu(s2_exception_vec, lduCfg).asUInt.orR
 
   //Dasics load access fault  
-  when (io.dasicsResp.dasics_fault > io.in.bits.uop.cf.dasicsFaultReason) { // DasicsFaultReason.LoadDasicsFault
+  when (!s2_is_prefetch && !io.in.bits.tlbMiss && io.dasicsResp.dasics_fault > io.in.bits.uop.cf.dasicsFaultReason) { // DasicsFaultReason.LoadDasicsFault
     s2_exception_vec(dasicsUCheckFault) := io.in.bits.uop.cf.exceptionVec(dasicsUCheckFault) || io.dasicsResp.mode === ModeU
     s2_exception_vec(dasicsSCheckFault) := io.in.bits.uop.cf.exceptionVec(dasicsSCheckFault) || io.dasicsResp.mode === ModeS
     s2_exception_dfreason := io.dasicsResp.dasics_fault

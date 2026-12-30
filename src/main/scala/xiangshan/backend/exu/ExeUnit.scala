@@ -158,15 +158,22 @@ class JumpCSRExeUnit(implicit p: Parameters) extends ExeUnit(JumpCSRExeUnitCfg){
 
   val (jump_valid, jump_func) = (jump.io.in.valid, jump.io.in.bits.uop.ctrl.fuOpType)
 
-  // Activate csr module for DASICSCALL instructions
+  // Recheck the current privilege mode at execution. A killed/denied call
+  // must not redirect, write the link register or update the distributed CSR.
+  val callAllowed = csr.csrio.customCtrl.dasics_enable && !jump.io.in.bits.uop.cf.dasicsUntrusted
+  val callKilled = jump.io.in.bits.uop.robIdx.needFlush(io.redirect)
   when (jump_valid && JumpOpType.jumpOpIsDasicscall(jump_func)) {
-    csr.io.in.valid := true.B
+    csr.io.in.valid := callAllowed && !callKilled
+    when (!callAllowed || callKilled) {
+      io.out.bits.redirectValid := false.B
+      io.out.bits.uop.ctrl.rfWen := false.B
+    }
     csr.io.in.bits.src(0) := SignExt(jump.io.in.bits.uop.cf.pc, XLEN) + 4.U // snpc, not RVC
     // Write DasicsReturnPC
     csr.io.in.bits.uop.ctrl.imm := csr.DasicsReturnPc.U
     csr.io.in.bits.uop.ctrl.fuOpType := CSROpType.wrt
     // Receive illegal instruction exception from CSR
-    io.out.bits.uop.cf.exceptionVec(illegalInstr) := csr.io.out.bits.uop.cf.exceptionVec(illegalInstr)
+    io.out.bits.uop.cf.exceptionVec(illegalInstr) := !callAllowed || csr.io.out.bits.uop.cf.exceptionVec(illegalInstr)
   }
 }
 

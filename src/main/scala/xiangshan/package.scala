@@ -803,7 +803,7 @@ object JumpOpType {
     (uop: MicroOp) => FuType.storeCanAccept(uop.ctrl.fuType),
     FuType.stu, 1, 0, writeIntRf = false, writeFpRf = false,
     latency = UncertainLatency(),
-    exceptionOut = Seq(storeAddrMisaligned, storeAccessFault, storePageFault, dasicsUCheckFault, dasicsSCheckFault),
+    exceptionOut = Seq(illegalInstr, storeAddrMisaligned, storeAccessFault, storePageFault, dasicsUCheckFault, dasicsSCheckFault),
     trigger = true,
   )
 
