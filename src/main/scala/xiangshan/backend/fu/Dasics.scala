@@ -15,9 +15,12 @@ trait DasicsConst {
   val DasicsFaultWidth    = 3
   def sMainCfgMask: UInt = "h3fff".U(64.W)
   def uMainCfgMask: UInt = "hc3e".U(64.W)
-  // 8 bytes of granularity
+  // Data bounds retain every bit. Jump targets are halfword aligned.
+  val DasicsJumpGrainBit = 1
+  def jumpBoundMask(width: Int): UInt = ~((1 << DasicsJumpGrainBit) - 1).U(width.W)
+  // Only main-zone PC tagging uses 8-byte blocks.
   val DasicsGrain         = 8
-  val DasicsGrainBit      = log2Ceil(DasicsGrain)   
+  val DasicsGrainBit      = log2Ceil(DasicsGrain)
 }
 
 object DasicsOp{
@@ -74,21 +77,17 @@ class DasicsEntry(implicit p: Parameters) extends XSBundle with DasicsConst {
   val cfg = new DasicsMemConfig
   val boundHi, boundLo = UInt(XLEN.W)
 
-  // Lowest bits read/write as 0
-  def boundRegMask: UInt = (~(DasicsGrain - 1).U(XLEN.W)).asUInt
-
-  // Preserve the V3 user address width. Supervisor data bounds use XLEN.
+  // Both endpoint bytes must belong to this entry's [lo, hi) interval.
   def covers(first: UInt, last: UInt, isS: Bool): Bool = {
-    def grain(addr: UInt): UInt =
-      Cat(Mux(isS, addr(XLEN - 1, VAddrBits), 0.U), addr(VAddrBits - 1, DasicsGrainBit))
-    grain(first) >= grain(boundLo) && grain(last) < grain(boundHi)
+    def address(addr: UInt): UInt = Mux(isS, addr, addr(VAddrBits - 1, 0))
+    address(first) >= address(boundLo) && address(last) < address(boundHi)
   }
 
   // assign values (bounds parameter are XLEN-length)
   def gen(cfg: DasicsConfig, boundLo: UInt, boundHi: UInt): Unit = {
     this.cfg := cfg
-    this.boundLo := boundLo & boundRegMask
-    this.boundHi := boundHi & boundRegMask
+    this.boundLo := boundLo
+    this.boundHi := boundHi
   }
 }
 
@@ -97,21 +96,16 @@ class DasicsJumpEntry(implicit p: Parameters) extends XSBundle with DasicsConst 
   val cfg = new DasicsJumpConfig
   val boundHi, boundLo = UInt(XLEN.W)
 
-  // Lowest bits read/write as 0
-  def boundRegMask: UInt = (~(DasicsGrain - 1).U(XLEN.W)).asUInt
-
-  // Only check bounds, not checking permission
-  // bounds are 8-byte aligned
   def boundMatch(addr: UInt): Bool = {
-    val addrForComp = addr(VAddrBits - 1, DasicsGrainBit)
-    (addrForComp >= boundLo(VAddrBits - 1, DasicsGrainBit)) && (addrForComp < boundHi(VAddrBits - 1, DasicsGrainBit))
+    def halfword(a: UInt): UInt = a(VAddrBits - 1, DasicsJumpGrainBit)
+    halfword(addr) >= halfword(boundLo) && halfword(addr) < halfword(boundHi)
   }
 
   // assign values (bounds parameter are XLEN-length)
   def gen(cfg: DasicsConfig, boundLo: UInt, boundHi: UInt): Unit = {
     this.cfg := cfg
-    this.boundLo := Cat(boundLo(VAddrBits - 1, DasicsGrainBit),0.U(DasicsGrainBit.W))
-    this.boundHi := Cat(boundHi(VAddrBits - 1, DasicsGrainBit),0.U(DasicsGrainBit.W))
+    this.boundLo := boundLo & jumpBoundMask(XLEN)
+    this.boundHi := boundHi & jumpBoundMask(XLEN)
   }
 }
 
@@ -160,8 +154,7 @@ trait DasicsMethod extends DasicsConst { this: HasXSParameter =>
 
     val mem_bound_mapping = Map(
       (0 until memNum * 2).map(i => MaskedRegMap(
-        addr = memBoundBase + i, reg = mem_bounds(i),
-        wmask = DasicsEntry.boundRegMask, rmask = DasicsEntry.boundRegMask
+        addr = memBoundBase + i, reg = mem_bounds(i)
       )) : _*
     )
 
@@ -204,16 +197,12 @@ trait DasicsMethod extends DasicsConst { this: HasXSParameter =>
     val jump_bound_mapping = Map(
       (0 until jumpNum * 2).map(i => MaskedRegMap(
         addr = jumpBoundBase + i, reg = jump_bounds(i),
-        wmask = DasicsEntry.boundRegMask, rmask = DasicsEntry.boundRegMask
+        wmask = jumpBoundMask(XLEN), rmask = jumpBoundMask(XLEN)
       )) : _*
     )
 
     jump_cfg_mapping ++ jump_bound_mapping
   }
-
-
-  // Singleton companion object for DasicsEntry, with implicit parameters set
-  private object DasicsEntry extends DasicsEntry
 }
 
 class DasicsMemIO(implicit p: Parameters) extends XSBundle with DasicsConst {
